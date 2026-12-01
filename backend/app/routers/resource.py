@@ -20,6 +20,8 @@ from app.services.photo import PhotoService
 from app.services.species import SpeciesService
 from app.services.marker import MarkerService
 from app.services.report import ReportService
+from app.services.baseline import BaselineService
+from app.services.survey_review import SurveyReviewService
 
 router = APIRouter(prefix="/api", tags=["业务资源"])
 
@@ -186,6 +188,55 @@ def link_species_to_route(species_id: int, route_id: int = Query(...)) -> Action
         return ActionResult(ok=False, message="物种记录或路线不存在")
     store.link_species_to_route(species_id, route_id)
     return ActionResult(ok=True, message="物种记录已关联到巡护路线")
+
+
+# ═══════════════════════════════════════════════════════
+# 调查点复核单 API：无参照反馈入口与调查参照确认
+# ═══════════════════════════════════════════════════════
+
+@router.post("/cross/baseline/{baseline_id}/review")
+def create_baseline_review(baseline_id: int, payload: EntryPayload) -> ActionResult:
+    """无参照反馈入口：从本底调查记录发起调查点复核单。"""
+    baseline_svc = BaselineService()
+    entry, missing = baseline_svc.create_review(baseline_id, payload.values)
+    if missing:
+        return ActionResult(ok=False, message=f"缺少必填字段：{'、'.join(missing)}")
+    return ActionResult(ok=True, message="调查点复核单已登记并关联到调查记录", entry=entry)
+
+
+@router.post("/cross/baseline/{baseline_id}/link-review")
+def link_baseline_review(baseline_id: int, review_id: int = Query(...)) -> ActionResult:
+    """把已回传的复核单关联到调查记录（离线带回后补关联）。"""
+    baseline_svc = BaselineService()
+    ok, message = baseline_svc.link_review(baseline_id, review_id)
+    return ActionResult(ok=ok, message=message)
+
+
+@router.get("/cross/baseline/{baseline_id}/reviews")
+def baseline_reviews(baseline_id: int) -> list[dict[str, Any]]:
+    """获取调查记录关联的调查点复核单。"""
+    baseline_svc = BaselineService()
+    return baseline_svc.linked_reviews(baseline_id)
+
+
+@router.get("/cross/baseline/{baseline_id}/reference")
+def baseline_reference(baseline_id: int) -> dict[str, Any]:
+    """巡护员从调查切换回来时查看的明确参照。"""
+    baseline_svc = BaselineService()
+    result = baseline_svc.confirmed_reference(baseline_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail=f"调查记录 {baseline_id} 不存在或已归档")
+    return result
+
+
+@router.get("/cross/review/{review_id}/reference")
+def review_reference(review_id: int) -> dict[str, Any]:
+    """调查参照确认：候选参照及签认、本轮采用、下轮补查与采集证据。"""
+    review_svc = SurveyReviewService()
+    detail = review_svc.reference_detail(review_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"复核单 {review_id} 不存在或已归档")
+    return detail
 
 
 # ═══════════════════════════════════════════════════════

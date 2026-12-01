@@ -38,6 +38,13 @@ body { margin: 0; background: #f6f8fb; color: #1f2937; }
 .create-field { display: block; margin-bottom: 10px; }
 .create-field span { display: block; color: var(--muted); font-size: 12px; margin-bottom: 4px; }
 .create-field input { width: 100%; box-sizing: border-box; border: 1px solid var(--border); border-radius: 6px; padding: 8px; }
+.modal-desc { color: var(--muted); font-size: 13px; margin: 4px 0 10px; }
+.modal-subhead { margin: 12px 0 6px; font-size: 14px; }
+.candidate-list { list-style: none; margin: 0 0 8px; padding: 0; }
+.candidate-item { padding: 6px 0; border-bottom: 1px dashed var(--border); font-size: 13px; }
+.candidate-item em { font-style: normal; margin: 0 6px; }
+.candidate-ok { color: #067647; }
+.candidate-block { color: #b42318; }
 /* DAG 拓扑图 */
 .dag-wrap { position: relative; overflow: hidden; border: 1px solid var(--border); border-radius: 8px; background: #fff; min-height: 320px; user-select: none; }
 .dag-svg { width: 100%; height: 100%; }

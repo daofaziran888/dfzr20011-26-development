@@ -314,6 +314,19 @@ class Store:
         """Link a marker as waypoint on a patrol route."""
         return self.link_ref("marker", marker_id, "patrol_route", route_id, "waypoint_on")
 
+    def link_baseline_review(self, baseline_id, review_id):
+        """Link a survey review form to a baseline survey (no-reference feedback)."""
+        return self.link_ref("baseline", baseline_id, "survey_review", review_id, "no_reference_feedback")
+
+    def get_baseline_reviews(self, baseline_id):
+        """Get review forms linked from a baseline survey."""
+        refs = self.get_refs_from("baseline", baseline_id, "no_reference_feedback")
+        return [self.find(r["target_module"], r["target_id"]) for r in refs if self.find(r["target_module"], r["target_id"])]
+
+    def link_review_marker(self, review_id, marker_id):
+        """Link the adopted new marker to a survey review form."""
+        return self.link_ref("survey_review", review_id, "marker", marker_id, "adopted_reference")
+
     def get_route_samples(self, route_id):
         """Get all water samples for a patrol route."""
         refs = self.get_refs_to("patrol_route", route_id, "sampled_on")

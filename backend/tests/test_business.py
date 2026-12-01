@@ -41,6 +41,8 @@ from app.services.photo import PhotoService
 from app.services.marker import MarkerService
 from app.services.report import ReportService
 from app.services.offline_sync import OfflineSyncService
+from app.services.baseline import BaselineService
+from app.services.survey_review import SurveyReviewService
 
 
 class TestPatrolToDispatchChain(unittest.TestCase):
@@ -314,6 +316,246 @@ class TestOfflineSync(unittest.TestCase):
         self.assertEqual(result["synced"], 1)
         route_species = store.get_route_species(2)
         self.assertGreater(len(route_species), 0)
+
+
+class TestSurveyReviewWorkflow(unittest.TestCase):
+    """测试：调查点复核单——三种无参照原因分别处理、唯一有效参照、同址核验与留待下轮"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._db_path = tempfile.mktemp(suffix="_review.sqlite3")
+        Path(cls._db_path).unlink(missing_ok=True)
+        os.environ["WORKBENCH_DB"] = cls._db_path
+        import app.store as sm
+        sm.store.path = Path(cls._db_path)
+        sm.store.__init__()
+        cls.review = SurveyReviewService()
+        cls.marker = MarkerService()
+
+    @classmethod
+    def tearDownClass(cls):
+        Path(cls._db_path).unlink(missing_ok=True)
+
+    def test_01_review_seeds_ready(self):
+        """复核单种子数据就绪，迟到新桩带有自己的到场签认"""
+        rows = store.rows("survey_review")
+        self.assertEqual(len(rows), 4)
+        marker = SurveyReviewService.find_marker("MARK-LZH-002")
+        self.assertIsNotNone(marker)
+        self.assertEqual(marker["到场签认"], "王河长")
+
+    def test_02_reason_actions_are_distinct(self):
+        """暂无底图不能当作没有桩：确认无桩被拒绝并给出各自的可继续动作"""
+        entry, msg = self.review.run_action(1, "确认无桩")
+        self.assertIsNone(entry)
+        self.assertIn("没有缓存底图不等于没有桩", msg)
+        entry, msg = self.review.run_action(2, "确认无桩")
+        self.assertIsNone(entry)
+        self.assertIn("定位失败不等于没有桩", msg)
+
+    def test_03_manual_record_needs_evidence_location_people(self):
+        """暂无底图的手工记录补录：证据、地点、人员、签认缺一不可"""
+        entry, missing = self.review.create_entry({
+            "调查点名称": "测试点M", "调查范围": "测试调查区", "无参照原因": "暂无底图",
+        })
+        self.assertIsNotNone(entry)
+        entry, msg = self.review.run_action(entry["id"], "补录手工位置")
+        self.assertIsNone(entry)
+        self.assertIn("手工位置", msg)
+        self.assertIn("采集证据", msg)
+        with store.edit("survey_review"):
+            row = store.find("survey_review", 5)
+            row.update({
+                "手工位置": "N32°35'52\" E117°18'05\"",
+                "采集证据": "现场照片2张",
+                "采集人员": "张巡护",
+                "到场签认": "李监测",
+            })
+        entry, msg = self.review.run_action(5, "补录手工位置")
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["status"], "待确认")
+        self.assertIn("证据、地点和人员", msg)
+
+    def test_04_relocate_after_permission_on(self):
+        """定位失败（定位权限关闭）：重新定位前须先采集到位置"""
+        entry, msg = self.review.run_action(2, "重新定位")
+        self.assertIsNone(entry)
+        self.assertIn("开启定位权限", msg)
+        with store.edit("survey_review"):
+            store.find("survey_review", 2)["手工位置"] = "N32°37'31\" E117°16'20\""
+        entry, msg = self.review.run_action(2, "重新定位")
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["status"], "待确认")
+
+    def test_05_confirm_no_stake_is_terminal(self):
+        """现场确实找不到界桩：经到场签认确认无桩，本轮参照记为无"""
+        entry, msg = self.review.run_action(3, "确认无桩")
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["status"], "已确认")
+        self.assertEqual(entry["本轮参照"], "无")
+        entry, msg = self.review.run_action(3, "采用手工位置")
+        self.assertIsNone(entry)
+        self.assertIn("只能产出一个有效参照", msg)
+
+    def test_06_reference_detail_then_adopt_manual_and_defer(self):
+        """手工位置与新桩都具备现场签认：查看候选后采用手工位置，新桩留待下轮"""
+        detail = self.review.reference_detail(1)
+        self.assertEqual(len(detail["candidates"]), 2)
+        self.assertTrue(all(c["可用"] for c in detail["candidates"]))
+        self.assertIn("采用手工位置", detail["available_actions"])
+        self.assertIn("采用新桩", detail["available_actions"])
+        self.assertEqual(detail["采集证据"], "现场照片3张、手绘方位图1份")
+        self.assertEqual(detail["采集人员"], "张巡护")
+        entry, msg = self.review.run_action(1, "采用手工位置")
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["本轮参照"], "手工位置")
+        self.assertIn("留待下一轮补查", msg)
+        entry, msg = self.review.run_action(1, "采用新桩")
+        self.assertIsNone(entry)
+        self.assertIn("只能产出一个有效参照", msg)
+        entry, msg = self.review.run_action(1, "留待下轮")
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["下轮补查"], "新桩")
+        entry, msg = self.review.run_action(1, "留待下轮")
+        self.assertIsNone(entry)
+        self.assertIn("已留待下一轮补查", msg)
+
+    def test_07_adopt_marker_requires_onsite_signoff(self):
+        """采用新桩：新桩须已回传且具备自己的现场到场签认"""
+        entry, missing = self.review.create_entry({
+            "调查点名称": "测试点N", "调查范围": "测试调查区", "无参照原因": "现场无原桩",
+            "关联新桩编号": "MARK-SHH-001", "采集人员": "赵巡护", "到场签认": "李监测",
+        })
+        self.assertIsNotNone(entry)
+        rid = entry["id"]
+        self.review.run_action(rid, "提交确认")
+        entry, msg = self.review.run_action(rid, "采用新桩")
+        self.assertIsNone(entry)
+        self.assertIn("缺少现场到场签认", msg)
+        with store.edit("survey_review"):
+            store.find("survey_review", rid)["关联新桩编号"] = "MARK-NONE-999"
+        entry, msg = self.review.run_action(rid, "采用新桩")
+        self.assertIsNone(entry)
+        self.assertIn("尚未登记回传", msg)
+
+    def test_08_verify_same_site_then_no_defer(self):
+        """核验同址后两处视为同一地点：不再留待下轮补查"""
+        entry, missing = self.review.create_entry({
+            "调查点名称": "测试点P", "调查范围": "龙子湖水生植被调查区", "无参照原因": "暂无底图",
+            "手工位置": "N32°35'52\" E117°18'05\"", "采集证据": "照片1张",
+            "采集人员": "张巡护", "到场签认": "李监测", "关联新桩编号": "MARK-LZH-002",
+        })
+        self.assertIsNotNone(entry)
+        rid = entry["id"]
+        self.review.run_action(rid, "提交确认")
+        entry, msg = self.review.run_action(rid, "核验同址")
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["同址核验"], "已核验")
+        entry, msg = self.review.run_action(rid, "采用新桩")
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["本轮参照"], "新桩")
+        entry, msg = self.review.run_action(rid, "留待下轮")
+        self.assertIsNone(entry)
+        self.assertIn("同一地点", msg)
+
+    def test_09_marker_confirm_gated_by_review(self):
+        """界桩标识使用调查点复核单进行现场确认：复核单采用新桩后才能登记界桩"""
+        entry, msg = self.marker.run_action(5, "登记界桩")
+        self.assertIsNotNone(entry, "已有复核单采用该新桩，界桩可登记确认")
+        self.assertEqual(entry["status"], "已确认")
+
+    def test_10_marker_confirm_blocked_when_review_pending(self):
+        """复核单未确认新桩前，关联界桩不能登记确认"""
+        entry, missing = self.review.create_entry({
+            "调查点名称": "测试点Q", "调查范围": "测试调查区", "无参照原因": "现场无原桩",
+            "关联新桩编号": "MARK-LZH-001", "采集人员": "赵巡护", "到场签认": "李监测",
+        })
+        self.assertIsNotNone(entry)
+        entry, msg = self.marker.run_action(4, "登记界桩")
+        self.assertIsNone(entry)
+        self.assertIn("调查点复核单", msg)
+
+
+class TestBaselineReviewLink(unittest.TestCase):
+    """测试：本底调查无参照反馈入口与据明确参照办理调查"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._db_path = tempfile.mktemp(suffix="_baseline.sqlite3")
+        Path(cls._db_path).unlink(missing_ok=True)
+        os.environ["WORKBENCH_DB"] = cls._db_path
+        import app.store as sm
+        sm.store.path = Path(cls._db_path)
+        sm.store.__init__()
+        cls.baseline = BaselineService()
+        cls.review = SurveyReviewService()
+        cls.sync = OfflineSyncService()
+
+    @classmethod
+    def tearDownClass(cls):
+        Path(cls._db_path).unlink(missing_ok=True)
+
+    def test_01_create_review_from_baseline(self):
+        """无参照反馈入口：从调查记录发起复核单并关联"""
+        entry, missing = self.baseline.create_review(1, {
+            "调查点名称": "淠河上段X点", "无参照原因": "暂无底图",
+            "手工位置": "N32°38'00\" E117°15'40\"", "采集证据": "照片2张",
+            "采集人员": "张巡护", "到场签认": "李监测",
+        })
+        self.assertEqual(missing, [])
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["调查范围"], "淠河上段水生生物")
+        reviews = self.baseline.linked_reviews(1)
+        self.assertTrue(any(r["id"] == entry["id"] for r in reviews))
+
+    def test_02_baseline_confirm_blocked_until_reference_ready(self):
+        """复核单未产出明确参照前，调查记录不能登记确认"""
+        entry, msg = self.baseline.run_action(1, "登记调查")
+        self.assertIsNone(entry)
+        self.assertIn("尚未产出明确参照", msg)
+
+    def test_03_review_confirmed_then_baseline_proceeds(self):
+        """复核单确认参照后，巡护员从调查切换回来可办理调查"""
+        reviews = self.baseline.linked_reviews(1)
+        rid = reviews[0]["id"]
+        entry, msg = self.review.run_action(rid, "补录手工位置")
+        self.assertIsNotNone(entry)
+        entry, msg = self.review.run_action(rid, "采用手工位置")
+        self.assertIsNotNone(entry)
+        entry, msg = self.baseline.run_action(1, "登记调查")
+        self.assertIsNotNone(entry, msg)
+        self.assertEqual(entry["status"], "已确认")
+
+    def test_04_confirmed_reference_query(self):
+        """调查记录可查到本轮明确参照及采集证据"""
+        result = self.baseline.confirmed_reference(1)
+        self.assertIsNotNone(result["reference"])
+        self.assertEqual(result["reference"]["本轮参照"], "手工位置")
+        self.assertEqual(result["reference"]["采集证据"], "照片2张")
+        self.assertIn("明确参照", result["message"])
+
+    def test_05_link_existing_review_to_baseline(self):
+        """离线带回的复核单可补关联到调查记录"""
+        ok, msg = self.baseline.link_review(2, 1)
+        self.assertTrue(ok)
+        result = self.baseline.confirmed_reference(2)
+        self.assertIsNone(result["reference"])
+        self.assertTrue(any(p["复核单号"] == "REV-0001" for p in result["pending_reviews"]))
+
+    def test_06_offline_sync_accepts_survey_review(self):
+        """离线队列回传的复核单（无缓存时手工记录）可同步入库"""
+        before = len(store.rows("survey_review"))
+        batch = [{
+            "_module": "survey_review",
+            "调查点名称": "离线带回点", "调查范围": "淠河上段水生生物调查区",
+            "无参照原因": "暂无底图", "手工位置": "N32°38'05\" E117°15'44\"",
+            "采集证据": "照片1张", "采集人员": "张巡护", "到场签认": "李监测",
+            "登记编号": "REV-O1", "负责人": "张巡护",
+            "生效版本": "v1.0", "备注说明": "离线回传",
+        }]
+        result = self.sync.receive_offline_batch(batch)
+        self.assertEqual(result["synced"], 1)
+        self.assertEqual(len(store.rows("survey_review")), before + 1)
 
 
 if __name__ == "__main__":

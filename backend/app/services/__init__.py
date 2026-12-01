@@ -16,6 +16,7 @@ from app.services.report import ReportService
 from app.services.rectify import RectifyService
 from app.services.season_report import SeasonReportService
 from app.services.baseline import BaselineService
+from app.services.survey_review import SurveyReviewService
 from app.services.warning import WarningService
 from app.services.vehicle import VehicleService
 from app.services.meeting import MeetingService
@@ -36,6 +37,7 @@ SERVICES: dict[str, BaseModuleService] = {
     "rectify": RectifyService(),
     "season_report": SeasonReportService(),
     "baseline": BaselineService(),
+    "survey_review": SurveyReviewService(),
     "warning": WarningService(),
     "vehicle": VehicleService(),
     "meeting": MeetingService(),
